@@ -97,6 +97,10 @@ async function runServerTests() {
         assert.strictEqual((await makeRequest('/reset', 'POST')).statusCode, 401);
         assert.strictEqual((await makeRequest('/reset', 'GET', AUTH)).statusCode, 405);
         assert.strictEqual((await makeRequest('/reset', 'POST', { ...AUTH, Origin: 'https://otro.example' })).statusCode, 403);
+        // Los 5 intentos fallidos anteriores cuentan: con 3 más se bloquea incluso la clave correcta
+        for (let i = 0; i < 3; i++) await makeRequest('/status', 'GET', wrong);
+        assert.strictEqual((await makeRequest('/status', 'GET', AUTH)).statusCode, 429);
+        assert.strictEqual((await makeRequest('/health')).statusCode, 200, 'El healthcheck nunca se bloquea');
         console.log("   ✓ Panel protegido.");
 
         console.log("\n=======================================================");

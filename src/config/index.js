@@ -40,6 +40,9 @@ export const BUSINESS_HOURS_ENV = {
 };
 // Clave del panel web (/qr, /status, /reset). Si falta, se genera una al arrancar y se muestra en los logs.
 export const PANEL_PASSWORD = (process.env.PANEL_PASSWORD || '').trim();
+// Copia cifrada de la sesión de WhatsApp (opcional): evita repetir el QR cuando Render borra el disco
+export const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
+export const SUPABASE_SECRET_KEY = (process.env.SUPABASE_SECRET_KEY || '').trim();
 export const USE_PAIRING_CODE = process.env.USE_PAIRING_CODE === 'true';
 export const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/[^0-9]/g, '');
 const cooldownMinutes = parseInt(process.env.OFF_HOURS_COOLDOWN_MINUTES, 10);

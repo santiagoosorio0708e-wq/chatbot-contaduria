@@ -11,7 +11,7 @@
  */
 
 // Regex para detectar y ofuscar patrones de API Keys (como Google Gemini / AIza...)
-const API_KEY_REGEX = /AIza[0-9A-Za-z-_]{35}|AQ\.[0-9A-Za-z-_]{40,}|key=[0-9A-Za-z-_]{20,}/gi;
+const API_KEY_REGEX = /AIza[0-9A-Za-z-_]{35}|AQ\.[0-9A-Za-z-_]{40,}|key=[0-9A-Za-z-_]{20,}|sb_secret_[0-9A-Za-z-_]+/gi;
 
 /**
  * Sanitiza texto o errores eliminando cualquier rastro de API keys o credenciales.

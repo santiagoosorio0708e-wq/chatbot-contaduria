@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
 import makeWASocket, {
-    useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
     makeCacheableSignalKeyStore,
@@ -15,10 +14,13 @@ import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import {
     AUTH_FOLDER_PATH,
+    SUPABASE_URL,
+    SUPABASE_SECRET_KEY,
     USE_PAIRING_CODE,
     PHONE_NUMBER
 } from '../config/index.js';
 import { geminiService } from './gemini.js';
+import { SessionStore } from './sessionStore.js';
 import { scheduleGuard } from '../utils/hours.js';
 import { sanitizeInput, redactSensitiveData, isPureEmoji, isUnintelligibleOrSingleChar } from '../utils/security.js';
 
@@ -100,7 +102,9 @@ const sentSummaries = new Map();    // canonicalId -> { msgCount: number, timest
 // Cola ligera para serializar envíos salientes y evitar colisiones de llaves Signal
 let outboundSendChain = Promise.resolve();
 
-const SAVED_CONTACTS_FILE = path.join(AUTH_FOLDER_PATH, 'saved_contacts.json');
+const SAVED_CONTACTS_NAME = 'saved_contacts.json';
+const SAVED_CONTACTS_FILE = path.join(AUTH_FOLDER_PATH, SAVED_CONTACTS_NAME);
+const sessionStore = new SessionStore({ url: SUPABASE_URL, key: SUPABASE_SECRET_KEY, folder: AUTH_FOLDER_PATH });
 const MANUAL_MUTE_DURATION_MS = 12 * 60 * 60 * 1000; // 12 horas cuando la contadora interviene o recibe transferencia
 const USER_DEBOUNCE_MS = 2200; // 2.2 segundos para consolidar mensajes seguidos del mismo usuario
 const USER_MAX_BATCH_WAIT_MS = 6000;
@@ -254,7 +258,9 @@ function schedulePersistSavedContacts() {
                 items: Array.from(savedContactsSet).slice(-5000),
                 lidLinks: Array.from(lidToPhoneMap.entries()).slice(-1000)
             };
-            await fs.promises.writeFile(SAVED_CONTACTS_FILE, JSON.stringify(payload), 'utf8');
+            const content = JSON.stringify(payload);
+            await fs.promises.writeFile(SAVED_CONTACTS_FILE, content, 'utf8');
+            sessionStore.save(SAVED_CONTACTS_NAME, content);
         } catch (err) {
             console.warn('⚠️ [Contactos] No se pudo guardar saved_contacts.json:', err.message);
         }
@@ -744,7 +750,9 @@ export async function startWhatsAppClient() {
     latestPairingCode = null;
 
     try {
-        const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER_PATH);
+        const { state, saveCreds } = await sessionStore.useAuthState();
+        // Tras recuperar la copia, la agenda guardada ya está en disco
+        if (!hasBootstrappedSavedContacts) loadPersistedSavedContacts();
         const { version, isLatest } = await fetchLatestBaileysVersion();
 
         console.log(`📦 Versión de Baileys: v${version.join('.')}${isLatest ? ' (última versión)' : ''}`);
@@ -946,6 +954,9 @@ export async function startWhatsAppClient() {
                     } catch (err) {
                         console.warn('⚠️ No se pudo eliminar la carpeta de autenticación:', err.message);
                     }
+
+                    await sessionStore.clear().catch(err =>
+                        console.warn('⚠️ [Sesión] No se pudo borrar la copia:', redactSensitiveData(err.message)));
 
                     reconnectTimeout = setTimeout(() => {
                         console.log('🔄 Reiniciando Baileys para generar nuevo código QR limpio...');
@@ -1209,6 +1220,7 @@ export async function stopWhatsAppClient() {
         cleanupSocket(activeSocket);
         activeSocket = null;
     }
+    await sessionStore.flush().catch(() => {});
 }
 
 export function getBotStatus() {
@@ -1245,6 +1257,8 @@ export async function resetWhatsAppSession() {
         fs.rmSync(AUTH_FOLDER_PATH, { recursive: true, force: true });
         console.log('✅ Carpeta de credenciales limpiada correctamente.');
     } catch (e) {}
+    await sessionStore.clear().catch(err =>
+        console.warn('⚠️ [Sesión] No se pudo borrar la copia:', redactSensitiveData(err.message)));
 
     botStatus = 'initializing';
     latestQr = null;

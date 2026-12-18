@@ -27,6 +27,29 @@ function isPanelAuthorized(req) {
     return crypto.timingSafeEqual(sha256(password), panelPasswordHash);
 }
 
+// Bloqueo por intentos fallidos: una clave fácil de recordar no debe poder adivinarse a fuerza de pruebas
+const MAX_LOGIN_FAILURES = 8;
+const LOGIN_BLOCK_MS = 15 * 60 * 1000;
+const MAX_TRACKED_IPS = 1000;
+const loginFailures = new Map(); // ip -> { count, resetAt }
+
+function isLoginBlocked(ip) {
+    const record = loginFailures.get(ip);
+    if (!record) return false;
+    if (Date.now() > record.resetAt) {
+        loginFailures.delete(ip);
+        return false;
+    }
+    return record.count >= MAX_LOGIN_FAILURES;
+}
+
+function registerLoginFailure(ip) {
+    const count = (loginFailures.get(ip)?.count || 0) + 1;
+    loginFailures.delete(ip);
+    if (loginFailures.size >= MAX_TRACKED_IPS) loginFailures.delete(loginFailures.keys().next().value);
+    loginFailures.set(ip, { count, resetAt: Date.now() + LOGIN_BLOCK_MS });
+}
+
 // El navegador reenvía la clave automáticamente: se rechazan las acciones iniciadas desde otro sitio
 function isSameOrigin(req) {
     const { origin, host } = req.headers;
@@ -463,7 +486,12 @@ export function startWebServer(portOverride = null) {
         }
 
         // Todo lo demás permite vincular o desvincular WhatsApp: exige la clave del panel
+        if (isLoginBlocked(clientIp)) {
+            res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '900' });
+            return res.end('Demasiados intentos fallidos. Espera 15 minutos.');
+        }
         if (!isPanelAuthorized(req)) {
+            if (req.headers.authorization) registerLoginFailure(clientIp);
             res.writeHead(401, {
                 'Content-Type': 'text/plain; charset=utf-8',
                 'WWW-Authenticate': 'Basic realm="Panel Chatbot", charset="UTF-8"'
