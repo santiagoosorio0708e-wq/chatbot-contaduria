@@ -3,9 +3,8 @@ import http from 'http';
 
 // Fijar puerto de prueba para no colisionar
 process.env.PORT = '4005';
-process.env.PANEL_PASSWORD = 'clave-de-prueba';
 const { startWebServer } = await import('./src/server.js');
-const AUTH = { Authorization: 'Basic ' + Buffer.from('admin:clave-de-prueba').toString('base64') };
+const { setSessionLinkedForTest } = await import('./src/services/whatsapp.js');
 
 console.log("=== INICIANDO PRUEBAS DEL SERVIDOR HTTP Y RENDER ===");
 
@@ -72,7 +71,7 @@ async function runServerTests() {
 
         // 5. Probar Endpoint de Estado /status
         console.log("5. Probando GET /status...");
-        const statusRes = await makeRequest('/status', 'GET', AUTH);
+        const statusRes = await makeRequest('/status');
         assert.strictEqual(statusRes.statusCode, 200);
         const statusBody = JSON.parse(statusRes.body);
         assert.strictEqual(statusBody.status, 'running');
@@ -81,27 +80,22 @@ async function runServerTests() {
 
         // 6. Probar Panel Web /qr
         console.log("6. Probando GET /qr...");
-        const qrRes = await makeRequest('/qr', 'GET', AUTH);
+        const qrRes = await makeRequest('/qr');
         assert.strictEqual(qrRes.statusCode, 200);
         assert.ok(qrRes.body.includes('<!DOCTYPE html>'));
         assert.ok(qrRes.body.includes('Despacho de Contaduría Pública'));
         console.log("   ✓ Panel web /qr renderizado correctamente.");
 
-        // 7. El panel exige clave y /reset no acepta GET ni otros orígenes
-        console.log("7. Probando protección del panel...");
-        const wrong = { Authorization: 'Basic ' + Buffer.from('admin:otra').toString('base64') };
-        for (const path of ['/', '/qr', '/qr.png', '/status', '/reset']) {
-            assert.strictEqual((await makeRequest(path)).statusCode, 401, `${path} debe exigir clave`);
-            assert.strictEqual((await makeRequest(path, 'GET', wrong)).statusCode, 401);
-        }
-        assert.strictEqual((await makeRequest('/reset', 'POST')).statusCode, 401);
-        assert.strictEqual((await makeRequest('/reset', 'GET', AUTH)).statusCode, 405);
-        assert.strictEqual((await makeRequest('/reset', 'POST', { ...AUTH, Origin: 'https://otro.example' })).statusCode, 403);
-        // Los 5 intentos fallidos anteriores cuentan: con 3 más se bloquea incluso la clave correcta
-        for (let i = 0; i < 3; i++) await makeRequest('/status', 'GET', wrong);
-        assert.strictEqual((await makeRequest('/status', 'GET', AUTH)).statusCode, 429);
-        assert.strictEqual((await makeRequest('/health')).statusCode, 200, 'El healthcheck nunca se bloquea');
-        console.log("   ✓ Panel protegido.");
+        // 7. /reset no acepta GET, otros orígenes, ni desvincular un WhatsApp activo
+        console.log("7. Probando protección de /reset...");
+        assert.strictEqual((await makeRequest('/reset')).statusCode, 405);
+        assert.strictEqual((await makeRequest('/reset', 'POST')).statusCode, 403);
+        assert.strictEqual((await makeRequest('/reset', 'POST', { Origin: 'https://otro.example' })).statusCode, 403);
+        setSessionLinkedForTest(true);
+        assert.strictEqual((await makeRequest('/reset', 'POST', { Origin: 'http://localhost:4005' })).statusCode, 409);
+        assert.ok(!(await makeRequest('/qr')).body.includes('action="/reset"'), 'Sin botón de reinicio si está vinculado');
+        setSessionLinkedForTest(false);
+        console.log("   ✓ Reinicio protegido.");
 
         console.log("\n=======================================================");
         console.log("✔ TODAS LAS PRUEBAS DEL SERVIDOR WEB PASARON CON ÉXITO");

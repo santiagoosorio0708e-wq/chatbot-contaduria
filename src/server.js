@@ -1,8 +1,7 @@
 import http from 'http';
-import crypto from 'crypto';
 import QRCode from 'qrcode';
-import { getBotStatus, getLatestQr, getLatestPairingCode, resetWhatsAppSession } from './services/whatsapp.js';
-import { PORT, IS_CONFIGURED, USE_PAIRING_CODE, PANEL_PASSWORD } from './config/index.js';
+import { getBotStatus, getLatestQr, getLatestPairingCode, isSessionLinked, resetWhatsAppSession } from './services/whatsapp.js';
+import { PORT, IS_CONFIGURED, USE_PAIRING_CODE } from './config/index.js';
 import { 
     safeJsonStringify, 
     escapeHtml, 
@@ -14,43 +13,7 @@ import {
 const apiRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 60 });
 const healthRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 180 });
 
-// Sin clave configurada el panel sigue protegido: se genera una por arranque, visible solo en los logs
-const panelPassword = PANEL_PASSWORD || crypto.randomBytes(18).toString('base64url');
-const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
-const panelPasswordHash = sha256(panelPassword);
-
-function isPanelAuthorized(req) {
-    const [scheme, encoded] = (req.headers.authorization || '').split(' ');
-    if (scheme?.toLowerCase() !== 'basic' || !encoded) return false;
-    const credentials = Buffer.from(encoded, 'base64').toString('utf8');
-    const password = credentials.slice(credentials.indexOf(':') + 1);
-    return crypto.timingSafeEqual(sha256(password), panelPasswordHash);
-}
-
-// Bloqueo por intentos fallidos: una clave fácil de recordar no debe poder adivinarse a fuerza de pruebas
-const MAX_LOGIN_FAILURES = 8;
-const LOGIN_BLOCK_MS = 15 * 60 * 1000;
-const MAX_TRACKED_IPS = 1000;
-const loginFailures = new Map(); // ip -> { count, resetAt }
-
-function isLoginBlocked(ip) {
-    const record = loginFailures.get(ip);
-    if (!record) return false;
-    if (Date.now() > record.resetAt) {
-        loginFailures.delete(ip);
-        return false;
-    }
-    return record.count >= MAX_LOGIN_FAILURES;
-}
-
-function registerLoginFailure(ip) {
-    const count = (loginFailures.get(ip)?.count || 0) + 1;
-    loginFailures.delete(ip);
-    if (loginFailures.size >= MAX_TRACKED_IPS) loginFailures.delete(loginFailures.keys().next().value);
-    loginFailures.set(ip, { count, resetAt: Date.now() + LOGIN_BLOCK_MS });
-}
-
-// El navegador reenvía la clave automáticamente: se rechazan las acciones iniciadas desde otro sitio
+// Rechaza reinicios iniciados desde otro sitio web
 function isSameOrigin(req) {
     const { origin, host } = req.headers;
     if (!origin) return false;
@@ -181,11 +144,11 @@ function renderDashboardHtml(status, qr, pairingCode) {
                 </div>
                 <h3>Cliente Desconectado</h3>
                 <p class="description">El cliente de WhatsApp perdió la conexión. Se está intentando reconectar automáticamente...</p>
-                <div style="margin-top: 1.25rem;">
+                ${isSessionLinked() ? '' : `<div style="margin-top: 1.25rem;">
                     <form method="post" action="/reset"><button type="submit" style="display: inline-block; border: 0; cursor: pointer; background: #2563eb; color: #ffffff; padding: 10px 22px; border-radius: 8px; text-decoration: none; font-weight: 500; font-size: 0.9rem; transition: background 0.2s;">
                         🔄 Generar Nuevo Código QR
                     </button></form>
-                </div>
+                </div>`}
             </div>
         `;
     } else {
@@ -485,20 +448,6 @@ export function startWebServer(portOverride = null) {
             return res.end(safeJsonStringify({ error: 'Límite de solicitudes excedido. Intenta más tarde.' }));
         }
 
-        // Todo lo demás permite vincular o desvincular WhatsApp: exige la clave del panel
-        if (isLoginBlocked(clientIp)) {
-            res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '900' });
-            return res.end('Demasiados intentos fallidos. Espera 15 minutos.');
-        }
-        if (!isPanelAuthorized(req)) {
-            if (req.headers.authorization) registerLoginFailure(clientIp);
-            res.writeHead(401, {
-                'Content-Type': 'text/plain; charset=utf-8',
-                'WWW-Authenticate': 'Basic realm="Panel Chatbot", charset="UTF-8"'
-            });
-            return res.end('Acceso restringido. Usa la clave del panel.');
-        }
-
         // 6. Endpoint de estado JSON
         if (pathname === '/status') {
             res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -554,6 +503,11 @@ export function startWebServer(portOverride = null) {
                 res.writeHead(isResetRequest ? 403 : 405, { 'Content-Type': 'text/plain; charset=utf-8' });
                 return res.end('Usa el botón del panel para reiniciar la sesión.');
             }
+            // El panel es público: con un WhatsApp vinculado nadie puede desconectarlo desde la web
+            if (isSessionLinked()) {
+                res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8' });
+                return res.end('Hay un WhatsApp vinculado. Para desvincularlo usa Dispositivos vinculados en el celular.');
+            }
             resetWhatsAppSession().catch(err => console.error('Error en /reset:', err));
             res.writeHead(303, { 'Location': '/qr' });
             return res.end();
@@ -567,11 +521,7 @@ export function startWebServer(portOverride = null) {
     server.listen(listenPort, '0.0.0.0', () => {
         console.log(`[Web Server] Servidor web activo en el puerto ${listenPort}`);
         console.log(`[Web Server] Healthcheck de Render en: /health`);
-        console.log(`[Web Server] Panel de vinculación en: /qr o / (usuario: admin)`);
-        if (!PANEL_PASSWORD) {
-            console.log(`[Web Server] Clave temporal del panel: ${panelPassword}`);
-            console.log('[Web Server] Define PANEL_PASSWORD en Render para usar una clave fija.');
-        }
+        console.log(`[Web Server] Panel de vinculación en: /qr o /`);
     });
 
     return server;

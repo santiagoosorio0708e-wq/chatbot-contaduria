@@ -223,7 +223,7 @@ Gracias a la migración a **Baileys**, el bot consume solo ~45MB de RAM, funcion
    * `USE_PAIRING_CODE`: `false` (o `true` si prefieres código de 8 dígitos)
    * `PHONE_NUMBER`: (Opcional si usas pairing code, ej: `573001234567`)
 5. Haz clic en **Deploy Web Service**.
-6. Abre `https://tu-servicio.onrender.com/qr` en tu navegador y vincula tu WhatsApp. Usuario: `admin`; clave: la variable `PANEL_PASSWORD` o, si no la defines, la clave temporal que aparece en los logs al arrancar.
+6. Abre `https://tu-servicio.onrender.com/qr` en tu navegador y vincula tu WhatsApp. El panel es público: escanea el QR apenas despliegues. Con un WhatsApp vinculado, el reinicio desde la web queda bloqueado.
 
 ### 🔄 Mantener el Bot Activo 24/7
 El plan gratuito de Render suspende los servicios tras 15 minutos sin tráfico HTTP. Para mantenerlo activo 24/7:

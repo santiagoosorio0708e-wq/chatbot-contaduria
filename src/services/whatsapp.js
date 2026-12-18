@@ -77,6 +77,7 @@ let latestQr = null;
 let latestPairingCode = null;
 let activeSocket = null;
 let isShuttingDown = false;
+let sessionLinked = false; // Hay un WhatsApp vinculado, aunque esté reconectando
 let isConnecting = false;
 let reconnectTimeout = null;
 let isSyncingContacts = false;
@@ -751,6 +752,7 @@ export async function startWhatsAppClient() {
 
     try {
         const { state, saveCreds } = await sessionStore.useAuthState();
+        sessionLinked = Boolean(state.creds.account);
         // Tras recuperar la copia, la agenda guardada ya está en disco
         if (!hasBootstrappedSavedContacts) loadPersistedSavedContacts();
         const { version, isLatest } = await fetchLatestBaileysVersion();
@@ -945,6 +947,7 @@ export async function startWhatsAppClient() {
                 }
 
                 if (isLoggedOut) {
+                    sessionLinked = false;
                     console.log('🗑️ Sesión cerrada o invalidada (Logout 401). Limpiando credenciales para generar nuevo QR...');
                     savedContactsSet.clear();
                     hasBootstrappedSavedContacts = false;
@@ -974,6 +977,7 @@ export async function startWhatsAppClient() {
                 console.log('📌 Bot de Contaduría Pública activo y listo para atender mensajes.');
                 console.log('=============================================================\n');
                 botStatus = 'ready';
+                sessionLinked = true;
                 connectionOpenedAt = Date.now();
                 contactsSyncRetries = 0;
                 reconnectAttempts = 0;
@@ -1221,6 +1225,14 @@ export async function stopWhatsAppClient() {
         activeSocket = null;
     }
     await sessionStore.flush().catch(() => {});
+}
+
+export function isSessionLinked() {
+    return sessionLinked;
+}
+
+export function setSessionLinkedForTest(value) {
+    sessionLinked = value;
 }
 
 export function getBotStatus() {

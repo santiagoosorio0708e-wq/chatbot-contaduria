@@ -38,8 +38,6 @@ export const BUSINESS_HOURS_ENV = {
     morning: [process.env.BUSINESS_MORNING_START, process.env.BUSINESS_MORNING_END],
     afternoon: [process.env.BUSINESS_AFTERNOON_START, process.env.BUSINESS_AFTERNOON_END]
 };
-// Clave del panel web (/qr, /status, /reset). Si falta, se genera una al arrancar y se muestra en los logs.
-export const PANEL_PASSWORD = (process.env.PANEL_PASSWORD || '').trim();
 // Copia cifrada de la sesión de WhatsApp (opcional): evita repetir el QR cuando Render borra el disco
 export const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
 export const SUPABASE_SECRET_KEY = (process.env.SUPABASE_SECRET_KEY || '').trim();
