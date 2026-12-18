@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { startWhatsAppClient, stopWhatsAppClient } from './src/services/whatsapp.js';
 import { startWebServer } from './src/server.js';
+import { scheduleGuard } from './src/utils/hours.js';
 import { redactSensitiveData } from './src/utils/security.js';
 
 console.log('================================================================');
@@ -8,6 +9,9 @@ console.log('📊 INICIANDO CHATBOT DE CONTADURÍA PÚBLICA (RENDER FREE READY)'
 console.log('================================================================');
 
 // 1. Iniciar servidor web HTTP (requerido inmediatamente por Render para healthchecks en /health)
+const schedule = scheduleGuard.isWithinOperatingHours();
+console.log(`🕒 Horario vigente: ${scheduleGuard.describeSchedule()}`);
+console.log(`🕒 Ahora: ${schedule.currentTime || ''} -> ${schedule.isOpen ? 'ABIERTO' : 'CERRADO'}${schedule.reason ? ` (${schedule.reason})` : ''}`);
 const server = startWebServer();
 
 // 2. Iniciar cliente de WhatsApp con Baileys en segundo plano (ultra bajo consumo de RAM)

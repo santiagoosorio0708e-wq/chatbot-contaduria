@@ -4,12 +4,53 @@ import {
     SCHEDULE_CONFIG_PATH, 
     TIMEZONE, 
     ENABLE_SCHEDULE_RESTRICTION, 
-    OFF_HOURS_COOLDOWN_MINUTES 
+    OFF_HOURS_COOLDOWN_MINUTES,
+    BUSINESS_HOURS_ENV
 } from '../config/index.js';
+import { getColombianHoliday } from './holidays.js';
+
+function parseMinutes(value) {
+    const match = /^["']?([01]?\d|2[0-3]):([0-5]\d)["']?$/.exec((value || '').trim());
+    return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+function toHHmm(minutes) {
+    return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+
+function to12h(hhmm) {
+    const minutes = parseMinutes(hhmm);
+    const hour = Math.floor(minutes / 60);
+    return `${hour % 12 || 12}:${String(minutes % 60).padStart(2, '0')} ${hour < 12 ? 'AM' : 'PM'}`;
+}
+
+/**
+ * Construye los rangos a partir de BUSINESS_*. Devuelve null si no están definidos o si son inválidos,
+ * para no dejar al bot con un horario a medias.
+ */
+export function buildRangesFromEnv(env) {
+    const values = [...env.morning, ...env.afternoon];
+    if (values.every(v => !v)) return null;
+
+    const minutes = values.map(parseMinutes);
+    const [ms, me, as, ae] = minutes;
+    const valid = minutes.length === 4 && minutes.every(v => v !== null) && ms < me && me <= as && as < ae;
+    if (!valid) {
+        console.warn('⚠️ [Horario] Variables BUSINESS_* incompletas o inválidas. Se usa config/schedule.json.');
+        return null;
+    }
+    return [{ start: toHHmm(ms), end: toHHmm(me) }, { start: toHHmm(as), end: toHHmm(ae) }];
+}
 
 class ScheduleGuard {
     constructor() {
         this.config = this.loadConfig();
+        const envRanges = buildRangesFromEnv(BUSINESS_HOURS_ENV);
+        if (envRanges) {
+            for (const day of Object.values(this.config.weeklySchedule || {})) {
+                if (day.isOpen) day.ranges = envRanges;
+            }
+        }
         this.offHoursNotifiedUsers = new Map(); // senderId -> timestamp ms
     }
 
@@ -34,7 +75,7 @@ class ScheduleGuard {
                 saturday: { name: 'Sábado', isOpen: false, ranges: [] },
                 sunday: { name: 'Domingo', isOpen: false, ranges: [] }
             },
-            offHoursMessage: '¡Hola! Soy Estrella, la asistente virtual de Olga Garcés. En este momento nos encontramos fuera de nuestro horario de atención (Lunes a Viernes de 8:30 AM a 12:30 PM y de 2:00 PM a 6:00 PM).\n\nTan pronto iniciemos nuestra jornada laboral, con mucho gusto atenderemos y responderemos tu solicitud. ¡Gracias por escribirnos!'
+            offHoursMessage: '¡Hola! Soy Estrella, la asistente virtual de Olga Garcés. En este momento nos encontramos fuera de nuestro horario de atención ({horario}).\n\nTan pronto iniciemos nuestra jornada laboral, con mucho gusto atenderemos y responderemos tu solicitud. ¡Gracias por escribirnos!'
         };
     }
 
@@ -85,6 +126,16 @@ class ScheduleGuard {
             };
         }
 
+        const holiday = this.config.closeOnHolidays !== false ? getColombianHoliday(now) : null;
+        if (holiday) {
+            return {
+                isOpen: false,
+                currentTime: now.toFormat('yyyy-MM-dd HH:mm:ss (cccc)'),
+                timezone: this.getTimezone(),
+                reason: `Festivo en Colombia: ${holiday}`
+            };
+        }
+
         const currentMinutes = now.hour * 60 + now.minute;
 
         for (const range of dayConfig.ranges || []) {
@@ -112,8 +163,44 @@ class ScheduleGuard {
         };
     }
 
+    /** Horario vigente en texto, agrupando días seguidos con los mismos rangos. */
+    describeSchedule() {
+        const groups = [];
+        for (let i = 1; i <= 7; i++) {
+            const day = this.config.weeklySchedule?.[this.getDayKey(i)];
+            if (!day?.isOpen || !day.ranges?.length) continue;
+            const hours = day.ranges.map(r => `${to12h(r.start)} a ${to12h(r.end)}`).join(' y de ');
+            const last = groups[groups.length - 1];
+            if (last && last.hours === hours && last.lastIndex === i - 1) {
+                last.to = day.name;
+                last.lastIndex = i;
+            } else {
+                groups.push({ from: day.name, to: day.name, lastIndex: i, hours });
+            }
+        }
+        return groups
+            .map(g => `${g.from === g.to ? g.from : `${g.from} a ${g.to}`} de ${g.hours}`)
+            .join('; ');
+    }
+
     getOffHoursMessage() {
-        return this.config.offHoursMessage;
+        return this.config.offHoursMessage.replace('{horario}', this.describeSchedule());
+    }
+
+    /** Estado actual de la oficina para la IA: sin esto el modelo adivina si está abierto o cerrado. */
+    getLiveStatusPrompt(customDateTime = null) {
+        const status = this.isWithinOperatingHours(customDateTime);
+        const now = this.getNow(customDateTime).setLocale('es').toFormat("cccc d 'de' LLLL 'de' yyyy, h:mm a");
+        const rule = status.isOpen
+            ? 'La oficina está ABIERTA ahora mismo. PROHIBIDO decir que está cerrada, fuera de horario o que la contadora no está disponible, aunque mensajes anteriores de esta conversación lo digan.'
+            : 'La oficina está CERRADA ahora mismo. Puedes seguir tomando los datos del cliente; aclara que la contadora responderá al iniciar la próxima jornada. No prometas atención inmediata.';
+        const holidays = this.config.closeOnHolidays !== false ? ' Festivos: cerrado.' : '';
+        return `\n\n---\n\n## ESTADO ACTUAL DE LA OFICINA (DATO EN TIEMPO REAL, PREVALECE SOBRE TODO LO ANTERIOR)\n- Fecha y hora en Colombia: ${now}\n- Horario: ${this.describeSchedule()}.${holidays}\n- ${rule}`;
+    }
+
+    /** Permite reintentar el aviso si el envío falló. */
+    clearOffHoursNotification(senderId) {
+        this.offHoursNotifiedUsers.delete(senderId);
     }
 
     shouldSendOffHoursNotification(senderId) {

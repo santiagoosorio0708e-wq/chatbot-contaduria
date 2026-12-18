@@ -3,6 +3,7 @@ import { GoogleGenerativeAI, SchemaType } from '@google/generative-ai';
 import Bottleneck from 'bottleneck';
 import { GEMINI_API_KEY, IS_CONFIGURED, GEMINI_MODEL, CONTEXT_FILE_PATH } from '../config/index.js';
 import { sanitizeInput, redactSensitiveData, resolveWhatsAppContact } from '../utils/security.js';
+import { scheduleGuard } from '../utils/hours.js';
 
 // Limitadores separados para evitar que los resúmenes en segundo plano bloqueen las respuestas en vivo
 const chatLimiter = new Bottleneck({
@@ -176,6 +177,12 @@ No brindes asesoría sobre leyes de otros países y si el cliente solicita habla
         return sessionData;
     }
 
+    /** Indica si hay una conversación vigente con esta persona. */
+    hasActiveSession(senderId) {
+        const session = this.userSessions.get(senderId);
+        return Boolean(session?.history?.length) && (Date.now() - session.lastInteraction) <= SESSION_TTL_MS;
+    }
+
     recordManualTurn(senderId, userText, assistantText) {
         try {
             const sessionData = this.getChatSession(senderId);
@@ -292,7 +299,7 @@ No brindes asesoría sobre leyes de otros países y si el cliente solicita habla
 
                 const model = this.genAI.getGenerativeModel({
                     model: candidateModel,
-                    systemInstruction: this.systemInstruction,
+                    systemInstruction: this.systemInstruction + scheduleGuard.getLiveStatusPrompt(),
                     tools: idx === 0 ? this.getTools() : undefined,
                     generationConfig: {
                         temperature: 0.4,

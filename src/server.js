@@ -1,7 +1,8 @@
 import http from 'http';
+import crypto from 'crypto';
 import QRCode from 'qrcode';
 import { getBotStatus, getLatestQr, getLatestPairingCode, resetWhatsAppSession } from './services/whatsapp.js';
-import { PORT, IS_CONFIGURED, USE_PAIRING_CODE } from './config/index.js';
+import { PORT, IS_CONFIGURED, USE_PAIRING_CODE, PANEL_PASSWORD } from './config/index.js';
 import { 
     safeJsonStringify, 
     escapeHtml, 
@@ -13,13 +14,37 @@ import {
 const apiRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 60 });
 const healthRateLimiter = createRateLimiter({ windowMs: 60000, maxRequests: 180 });
 
+// Sin clave configurada el panel sigue protegido: se genera una por arranque, visible solo en los logs
+const panelPassword = PANEL_PASSWORD || crypto.randomBytes(18).toString('base64url');
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
+const panelPasswordHash = sha256(panelPassword);
+
+function isPanelAuthorized(req) {
+    const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+    if (scheme?.toLowerCase() !== 'basic' || !encoded) return false;
+    const credentials = Buffer.from(encoded, 'base64').toString('utf8');
+    const password = credentials.slice(credentials.indexOf(':') + 1);
+    return crypto.timingSafeEqual(sha256(password), panelPasswordHash);
+}
+
+// El navegador reenvía la clave automáticamente: se rechazan las acciones iniciadas desde otro sitio
+function isSameOrigin(req) {
+    const { origin, host } = req.headers;
+    if (!origin) return false;
+    try {
+        return new URL(origin).host === host;
+    } catch {
+        return false;
+    }
+}
+
 // Encabezados de seguridad reforzados
 const SECURITY_HEADERS = {
-    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://api.qrserver.com; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self';",
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://api.qrserver.com; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';",
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'X-XSS-Protection': '0',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Referrer-Policy': 'same-origin',
     'Permissions-Policy': 'geolocation=(), camera=(), microphone=()',
     'Cross-Origin-Opener-Policy': 'same-origin',
     'Cross-Origin-Resource-Policy': 'same-origin',
@@ -134,9 +159,9 @@ function renderDashboardHtml(status, qr, pairingCode) {
                 <h3>Cliente Desconectado</h3>
                 <p class="description">El cliente de WhatsApp perdió la conexión. Se está intentando reconectar automáticamente...</p>
                 <div style="margin-top: 1.25rem;">
-                    <a href="/reset" style="display: inline-block; background: #2563eb; color: #ffffff; padding: 10px 22px; border-radius: 8px; text-decoration: none; font-weight: 500; font-size: 0.9rem; transition: background 0.2s;">
+                    <form method="post" action="/reset"><button type="submit" style="display: inline-block; border: 0; cursor: pointer; background: #2563eb; color: #ffffff; padding: 10px 22px; border-radius: 8px; text-decoration: none; font-weight: 500; font-size: 0.9rem; transition: background 0.2s;">
                         🔄 Generar Nuevo Código QR
-                    </a>
+                    </button></form>
                 </div>
             </div>
         `;
@@ -383,7 +408,8 @@ export function startWebServer(portOverride = null) {
         }
 
         // 3. Restringir métodos
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
+        const isResetRequest = req.method === 'POST' && req.url === '/reset';
+        if (req.method !== 'GET' && req.method !== 'HEAD' && !isResetRequest) {
             res.writeHead(405, { 
                 'Content-Type': 'application/json; charset=utf-8',
                 'Allow': 'GET, HEAD' 
@@ -391,9 +417,8 @@ export function startWebServer(portOverride = null) {
             return res.end(safeJsonStringify({ error: 'Método no permitido. Solo se aceptan solicitudes GET o HEAD.' }));
         }
 
-        const clientIp = req.headers['x-forwarded-for'] 
-            ? req.headers['x-forwarded-for'].split(',')[0].trim() 
-            : (req.socket.remoteAddress || '127.0.0.1');
+        // En Render, Cloudflare fija cf-connecting-ip; el primer valor de x-forwarded-for lo puede falsificar el cliente
+        const clientIp = req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '127.0.0.1';
 
         let pathname = '/';
         try {
@@ -435,6 +460,15 @@ export function startWebServer(portOverride = null) {
                 'Retry-After': '60'
             });
             return res.end(safeJsonStringify({ error: 'Límite de solicitudes excedido. Intenta más tarde.' }));
+        }
+
+        // Todo lo demás permite vincular o desvincular WhatsApp: exige la clave del panel
+        if (!isPanelAuthorized(req)) {
+            res.writeHead(401, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'WWW-Authenticate': 'Basic realm="Panel Chatbot", charset="UTF-8"'
+            });
+            return res.end('Acceso restringido. Usa la clave del panel.');
         }
 
         // 6. Endpoint de estado JSON
@@ -488,8 +522,12 @@ export function startWebServer(portOverride = null) {
 
         // 9. Reinicio manual de sesión y regeneración forzada de QR
         if (pathname === '/reset') {
+            if (!isResetRequest || !isSameOrigin(req)) {
+                res.writeHead(isResetRequest ? 403 : 405, { 'Content-Type': 'text/plain; charset=utf-8' });
+                return res.end('Usa el botón del panel para reiniciar la sesión.');
+            }
             resetWhatsAppSession().catch(err => console.error('Error en /reset:', err));
-            res.writeHead(302, { 'Location': '/qr' });
+            res.writeHead(303, { 'Location': '/qr' });
             return res.end();
         }
 
@@ -501,7 +539,11 @@ export function startWebServer(portOverride = null) {
     server.listen(listenPort, '0.0.0.0', () => {
         console.log(`[Web Server] Servidor web activo en el puerto ${listenPort}`);
         console.log(`[Web Server] Healthcheck de Render en: /health`);
-        console.log(`[Web Server] Panel de vinculación en: /qr o /`);
+        console.log(`[Web Server] Panel de vinculación en: /qr o / (usuario: admin)`);
+        if (!PANEL_PASSWORD) {
+            console.log(`[Web Server] Clave temporal del panel: ${panelPassword}`);
+            console.log('[Web Server] Define PANEL_PASSWORD en Render para usar una clave fija.');
+        }
     });
 
     return server;

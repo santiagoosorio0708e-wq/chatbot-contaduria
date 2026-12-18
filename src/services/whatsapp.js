@@ -104,6 +104,13 @@ const SAVED_CONTACTS_FILE = path.join(AUTH_FOLDER_PATH, 'saved_contacts.json');
 const MANUAL_MUTE_DURATION_MS = 12 * 60 * 60 * 1000; // 12 horas cuando la contadora interviene o recibe transferencia
 const USER_DEBOUNCE_MS = 2200; // 2.2 segundos para consolidar mensajes seguidos del mismo usuario
 const USER_MAX_BATCH_WAIT_MS = 6000;
+const CONTACTS_READY_MAX_WAIT_MS = 60 * 1000; // Espera máxima de la agenda tras conectar, antes de tratar a alguien como desconocido
+const CONTACTS_SYNC_MAX_RETRIES = 5;
+const RECONNECT_BASE_MS = 3500;
+const RECONNECT_MAX_MS = 60 * 1000;
+let connectionOpenedAt = 0;
+let contactsSyncRetries = 0;
+let reconnectAttempts = 0;
 
 function cleanupSocket(sockInstance) {
     if (!sockInstance) return;
@@ -183,6 +190,9 @@ export function registerLidPhoneLink(lidCandidate, pnCandidate) {
 export function getCanonicalChatId(remoteJid, msgKey = null) {
     const norm = normalizeAnyJid(remoteJid);
     if (!norm) return '';
+
+    // En mensajes propios, senderPn/senderLid identifican a la contadora, no al cliente del chat
+    if (msgKey?.fromMe) msgKey = null;
 
     if (norm.endsWith('@lid')) {
         const pnFromKey = extractCleanDigits(msgKey?.senderPn || msgKey?.participantPn || '');
@@ -349,14 +359,56 @@ export function clearSavedContactsForTest() {
     phoneToLidMap.clear();
 }
 
-function muteChat(canonicalId, durationMs = MANUAL_MUTE_DURATION_MS) {
-    if (!canonicalId) return;
+/** Si el chat se silenció como @lid y luego se conoció su teléfono, pasa el silencio a la identidad actual. */
+function adoptLinkedMute(canonicalId) {
+    const linkedLid = phoneToLidMap.get(extractCleanDigits(canonicalId));
+    if (!linkedLid || linkedLid === canonicalId || !mutedChats.has(linkedLid)) return;
+    if (!mutedChats.has(canonicalId)) mutedChats.set(canonicalId, mutedChats.get(linkedLid));
+    mutedChats.delete(linkedLid);
+}
+
+export function muteChat(canonicalId, durationMs = MANUAL_MUTE_DURATION_MS) {
+    if (!canonicalId || durationMs <= 0) return;
+    mutedChats.delete(canonicalId); // Reinsertar para que pruneMap descarte primero los más antiguos
     mutedChats.set(canonicalId, Date.now() + durationMs);
     pruneMap(mutedChats, 300);
 }
 
-function isChatMuted(canonicalId) {
+/**
+ * Decide si corresponde enviar el aviso de "fuera de horario".
+ * Nunca se envía con la oficina abierta ni en un chat que la contadora está atendiendo ella misma.
+ */
+export function shouldSendOffHoursNotice(canonicalId, customDateTime = null) {
+    if (scheduleGuard.isWithinOperatingHours(customDateTime).isOpen) return false;
+    if (isChatMuted(canonicalId)) return false;
+    return scheduleGuard.shouldSendOffHoursNotification(canonicalId);
+}
+
+/** Envía el aviso y devuelve su texto, o null si no salió. */
+async function sendOffHoursNotice(canonicalId, remoteJid) {
+    const text = scheduleGuard.getOffHoursMessage();
+    // El envío puede esperar en cola: se vuelve a comprobar justo antes de salir
+    const sent = await sendReliableMessage(remoteJid, text, () =>
+        !scheduleGuard.isWithinOperatingHours().isOpen && !isChatMuted(canonicalId));
+    if (!sent) scheduleGuard.clearOffHoursNotification(canonicalId);
+    return sent ? text : null;
+}
+
+function isContactListReady() {
+    return hasBootstrappedSavedContacts ||
+        (connectionOpenedAt > 0 && Date.now() - connectionOpenedAt > CONTACTS_READY_MAX_WAIT_MS);
+}
+
+async function waitForContactList() {
+    const deadline = Date.now() + CONTACTS_READY_MAX_WAIT_MS;
+    while (!isContactListReady() && !isShuttingDown && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 500));
+    }
+}
+
+export function isChatMuted(canonicalId) {
     if (!canonicalId) return false;
+    adoptLinkedMute(canonicalId);
     const exp = mutedChats.get(canonicalId);
     if (!exp) return false;
     if (Date.now() > exp) {
@@ -381,7 +433,7 @@ function cancelUserTimers(canonicalId) {
  * Espera brevemente si el socket está reconectando y envía el mensaje con almacenamiento en caché `getMessage`
  * para responder de inmediato a cualquier `<receipt type="retry">` de Signal.
  */
-async function sendReliableMessage(targetJid, textContent) {
+async function sendReliableMessage(targetJid, textContent, shouldStillSend = () => true) {
     if (!targetJid || !textContent) return null;
 
     const executeSend = async () => {
@@ -396,6 +448,7 @@ async function sendReliableMessage(targetJid, textContent) {
         if (!sock || isShuttingDown) {
             throw new Error('Socket de WhatsApp no disponible para enviar mensaje');
         }
+        if (!shouldStillSend()) return null;
 
         const payload = {
             text: textContent,
@@ -478,11 +531,23 @@ async function syncSavedContactsFromAppState(sock) {
         }
 
         await sock.resyncAppState(['critical_unblock_low'], false);
+        if (savedContactsSet.size === 0) {
+            // Baileys no lanza error si la descarga falla: una agenda vacía se trata como fallo
+            throw new Error('la agenda llegó vacía');
+        }
         hasBootstrappedSavedContacts = true;
+        contactsSyncRetries = 0;
         schedulePersistSavedContacts();
         console.log(`✅ [Contactos] Sincronización activa completada (${savedContactsSet.size} identificadores registrados).`);
     } catch (err) {
         console.warn('⚠️ [Contactos] Aviso durante sincronización de agenda:', redactSensitiveData(err.message));
+        if (!hasBootstrappedSavedContacts && contactsSyncRetries < CONTACTS_SYNC_MAX_RETRIES) {
+            contactsSyncRetries += 1;
+            const retry = setTimeout(() => {
+                if (activeSocket === sock) syncSavedContactsFromAppState(sock).catch(() => {});
+            }, 10000 * contactsSyncRetries);
+            if (retry.unref) retry.unref();
+        }
     } finally {
         isSyncingContacts = false;
     }
@@ -529,6 +594,9 @@ async function sendLeadSummaryToSelf(canonicalId, pushName, statusReason) {
  * Procesa de forma ordenada el mensaje consolidado de un número desconocido con Estrella (Gemini).
  */
 async function processUnknownContactTurn({ canonicalId, remoteJid, pushName, msgKey, combinedText }) {
+    // Recién conectado, la agenda puede no haber llegado: esperar para no ofrecer servicios a un cliente conocido
+    await waitForContactList();
+
     // Re-verificar si durante la ventana de espera fue agregado como contacto o silenciado por la contadora
     if (isSavedContact(remoteJid, msgKey) || isChatMuted(canonicalId)) {
         return;
@@ -536,7 +604,7 @@ async function processUnknownContactTurn({ canonicalId, remoteJid, pushName, msg
 
     // Si es una sola letra o ininteligible
     if (isUnintelligibleOrSingleChar(combinedText)) {
-        console.log(`❓ [Ininteligible] Mensaje de desconocido ${pushName} ("${combinedText}").`);
+        console.log(`❓ [Ininteligible] Mensaje de desconocido ${pushName}.`);
         const unintelligibleReply = "No he entendido tu mensaje. ¿Deseas que te comunique directamente con la contadora Olga Garcés?";
         await sendReliableMessage(remoteJid, unintelligibleReply);
         geminiService.recordManualTurn(canonicalId, combinedText, unintelligibleReply);
@@ -815,13 +883,16 @@ export async function startWhatsAppClient() {
                 latestQr = qr;
                 botStatus = 'qr_ready';
                 console.log('\n=============================================================');
-                console.log('📱 ESCANEA ESTE CÓDIGO QR CON WHATSAPP EN TU TELÉFONO:');
+                console.log('📱 CÓDIGO QR LISTO PARA ESCANEAR CON WHATSAPP');
                 console.log('   (WhatsApp > Ajustes / Menú > Dispositivos vinculados > Vincular un dispositivo)');
                 console.log('   También disponible visualmente en tu panel web: /qr');
                 console.log('=============================================================\n');
-                try {
-                    qrcode.generate(qr, { small: true });
-                } catch (e) {}
+                // En Render el QR llenaba los logs y ocultaba los errores: allí se usa el panel /qr
+                if (!process.env.RENDER) {
+                    try {
+                        qrcode.generate(qr, { small: true });
+                    } catch (e) {}
+                }
                 console.log('=============================================================\n');
             }
 
@@ -849,6 +920,13 @@ export async function startWhatsAppClient() {
                     clearTimeout(reconnectTimeout);
                     reconnectTimeout = null;
                 }
+
+                // Espera creciente ante caídas o sesiones en conflicto (p. ej. durante un despliegue)
+                const isLinked = Boolean(sock.authState?.creds?.me?.id);
+                const reconnectDelay = isLinked
+                    ? Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS)
+                    : RECONNECT_BASE_MS;
+                reconnectAttempts += 1;
 
                 if (statusCode === 515) {
                     console.log('🔄 [WhatsApp 515] Reinicio requerido tras sincronización inicial de QR. Reconectando limpiamente en 2s...');
@@ -878,13 +956,16 @@ export async function startWhatsAppClient() {
 
                 reconnectTimeout = setTimeout(() => {
                     startWhatsAppClient();
-                }, 3500);
+                }, reconnectDelay);
             } else if (connection === 'open') {
                 console.log('\n=============================================================');
                 console.log('✅ ¡CONEXIÓN EXITOSA CON WHATSAPP!');
                 console.log('📌 Bot de Contaduría Pública activo y listo para atender mensajes.');
                 console.log('=============================================================\n');
                 botStatus = 'ready';
+                connectionOpenedAt = Date.now();
+                contactsSyncRetries = 0;
+                reconnectAttempts = 0;
                 latestQr = null;
                 latestPairingCode = null;
 
@@ -907,11 +988,12 @@ export async function startWhatsAppClient() {
                     }
                 }
 
-                // Solo procesar notificaciones nuevas en tiempo real
-                if (chatUpdate.type !== 'notify') return;
+                const isLive = chatUpdate.type === 'notify';
 
                 for (const msg of chatUpdate.messages) {
                     if (!msg || !msg.message) continue;
+                    // Los mensajes diferidos solo interesan si los escribió la contadora (para no interrumpir su chat)
+                    if (!isLive && !msg.key?.fromMe) continue;
 
                     const messageId = msg.key?.id;
                     const remoteJid = msg.key?.remoteJid;
@@ -935,13 +1017,16 @@ export async function startWhatsAppClient() {
                     if (msg.key?.fromMe) {
                         const isProtocol = Boolean(msg.message?.protocolMessage || msg.message?.reactionMessage);
                         if (!isProtocol && !botSentMessageIds.has(messageId)) {
-                            const manualText = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim();
+                            const ownMessage = msg.message?.ephemeralMessage?.message || msg.message;
+                            const manualText = (ownMessage?.conversation || ownMessage?.extendedTextMessage?.text || '').trim();
+                            const sentAtMs = Number(msg.messageTimestamp) * 1000 || Date.now();
+                            adoptLinkedMute(canonicalId);
                             if (manualText === '/reactivar') {
                                 mutedChats.delete(canonicalId);
                                 console.log(`✅ [Reactivación Manual] Estrella reactivada para ${canonicalId}.`);
                             } else {
                                 cancelUserTimers(canonicalId);
-                                muteChat(canonicalId);
+                                muteChat(canonicalId, MANUAL_MUTE_DURATION_MS - (Date.now() - sentAtMs));
                                 console.log(`👩‍💼 [Intervención Manual] La contadora respondió directamente en ${canonicalId}. Bot silenciado en este chat.`);
                             }
                         }
@@ -997,12 +1082,11 @@ export async function startWhatsAppClient() {
                         }
 
                         // Fuera de horario laboral: enviar únicamente el aviso de horario de atención (respetando cooldown)
-                        if (scheduleGuard.shouldSendOffHoursNotification(canonicalId)) {
-                            const offHoursReply = scheduleGuard.getOffHoursMessage();
+                        if (shouldSendOffHoursNotice(canonicalId)) {
                             console.log(`⏰ [Contacto Agregado - Fuera de Horario] Enviando únicamente aviso de horario a ${pushName} (${canonicalId})...`);
-                            await sendReliableMessage(remoteJid, offHoursReply);
+                            await sendOffHoursNotice(canonicalId, remoteJid);
                         } else {
-                            console.log(`⏰ [Contacto Agregado - Fuera de Horario] Aviso ya enviado recientemente a ${pushName}. Omitiendo.`);
+                            console.log(`⏰ [Contacto Agregado - Fuera de Horario] Sin aviso para ${pushName}: ya se envió hace poco o la contadora está atendiendo el chat.`);
                         }
                         continue;
                     }
@@ -1042,14 +1126,7 @@ export async function startWhatsAppClient() {
                         continue;
                     }
 
-                    console.log(`\n📩 [Desconocido] Mensaje recibido de ${pushName} (${canonicalId}): "${text}"`);
-
-                    // Comando para reactivar bot si fue silenciado
-                    if (text === '/reactivar') {
-                        mutedChats.delete(canonicalId);
-                        await sendReliableMessage(remoteJid, '✅ Asistente virtual Estrella reactivada para este chat.');
-                        continue;
-                    }
+                    console.log(`\n📩 [Desconocido] Mensaje recibido de ${pushName} (${canonicalId}), ${text.length} caracteres`);
 
                     // Si el chat fue transferido a la contadora o ella intervino manualmente, no responder
                     if (isChatMuted(canonicalId)) {
@@ -1064,10 +1141,12 @@ export async function startWhatsAppClient() {
                     }
 
                     // Si es fuera de horario y es el primer mensaje del desconocido, enviar aviso de horario
-                    if (!scheduleStatus.isOpen && scheduleGuard.shouldSendOffHoursNotification(canonicalId)) {
-                        const offHoursReply = scheduleGuard.getOffHoursMessage();
-                        console.log(`⏰ [Desconocido - Fuera de Horario] Enviando aviso de horario a ${pushName}...`);
-                        await sendReliableMessage(remoteJid, offHoursReply);
+                    // (si ya conversa con Estrella no se interrumpe: ella conoce el estado actual de la oficina)
+                    const needsNotice = !geminiService.hasActiveSession(canonicalId) && shouldSendOffHoursNotice(canonicalId);
+                    const offHoursReply = needsNotice ? await sendOffHoursNotice(canonicalId, remoteJid) : null;
+                    // Si el aviso no salió (p. ej. la oficina abrió mientras esperaba), el mensaje sigue su curso normal
+                    if (offHoursReply) {
+                        console.log(`⏰ [Desconocido - Fuera de Horario] Aviso de horario enviado a ${pushName}.`);
                         geminiService.recordManualTurn(canonicalId, text, offHoursReply);
 
                         // Si ya dejó sus datos completos en ese primer mensaje y no escribe más, enviar resumen a "Tú" tras 3 min

@@ -19,10 +19,31 @@ export const IS_CONFIGURED = isConfigured;
 export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 export const PORT = parseInt(process.env.PORT, 10) || 3000;
 export const NODE_ENV = sanitizeInput(process.env.NODE_ENV || 'production', 30);
-export const TIMEZONE = process.env.TIMEZONE || 'America/Bogota';
+function resolveTimezone(value) {
+    const candidate = (value || '').trim();
+    if (!candidate) return 'America/Bogota';
+    try {
+        new Intl.DateTimeFormat('es-CO', { timeZone: candidate });
+        return candidate;
+    } catch {
+        // Una zona inválida haría que el bot creyera estar siempre cerrado
+        console.warn(`[Config Advertencia] TIMEZONE inválida ("${candidate}"). Usando America/Bogota.`);
+        return 'America/Bogota';
+    }
+}
+
+export const TIMEZONE = resolveTimezone(process.env.TIMEZONE);
+// Horario opcional desde variables de entorno (tiene prioridad sobre config/schedule.json)
+export const BUSINESS_HOURS_ENV = {
+    morning: [process.env.BUSINESS_MORNING_START, process.env.BUSINESS_MORNING_END],
+    afternoon: [process.env.BUSINESS_AFTERNOON_START, process.env.BUSINESS_AFTERNOON_END]
+};
+// Clave del panel web (/qr, /status, /reset). Si falta, se genera una al arrancar y se muestra en los logs.
+export const PANEL_PASSWORD = (process.env.PANEL_PASSWORD || '').trim();
 export const USE_PAIRING_CODE = process.env.USE_PAIRING_CODE === 'true';
 export const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/[^0-9]/g, '');
-export const OFF_HOURS_COOLDOWN_MINUTES = parseInt(process.env.OFF_HOURS_COOLDOWN_MINUTES || '60', 10);
+const cooldownMinutes = parseInt(process.env.OFF_HOURS_COOLDOWN_MINUTES, 10);
+export const OFF_HOURS_COOLDOWN_MINUTES = cooldownMinutes > 0 ? cooldownMinutes : 60;
 export const ENABLE_SCHEDULE_RESTRICTION = process.env.ENABLE_SCHEDULE_RESTRICTION !== 'false';
 export const AUTH_FOLDER_PATH = path.resolve(__dirname, '../../auth_info');
 export const CONTEXT_FILE_PATH = path.resolve(__dirname, '../../config/accounting_services_context.md');

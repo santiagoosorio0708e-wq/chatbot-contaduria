@@ -3,13 +3,15 @@ import http from 'http';
 
 // Fijar puerto de prueba para no colisionar
 process.env.PORT = '4005';
-import { startWebServer } from './src/server.js';
+process.env.PANEL_PASSWORD = 'clave-de-prueba';
+const { startWebServer } = await import('./src/server.js');
+const AUTH = { Authorization: 'Basic ' + Buffer.from('admin:clave-de-prueba').toString('base64') };
 
 console.log("=== INICIANDO PRUEBAS DEL SERVIDOR HTTP Y RENDER ===");
 
 const server = startWebServer(4005);
 
-function makeRequest(path, method = 'GET') {
+function makeRequest(path, method = 'GET', headers = {}) {
     return new Promise((resolve, reject) => {
         const req = http.request({
             hostname: '127.0.0.1',
@@ -17,7 +19,8 @@ function makeRequest(path, method = 'GET') {
             path: path,
             method: method,
             headers: {
-                'Host': 'localhost:4005'
+                'Host': 'localhost:4005',
+                ...headers
             }
         }, (res) => {
             let data = '';
@@ -69,7 +72,7 @@ async function runServerTests() {
 
         // 5. Probar Endpoint de Estado /status
         console.log("5. Probando GET /status...");
-        const statusRes = await makeRequest('/status');
+        const statusRes = await makeRequest('/status', 'GET', AUTH);
         assert.strictEqual(statusRes.statusCode, 200);
         const statusBody = JSON.parse(statusRes.body);
         assert.strictEqual(statusBody.status, 'running');
@@ -78,11 +81,23 @@ async function runServerTests() {
 
         // 6. Probar Panel Web /qr
         console.log("6. Probando GET /qr...");
-        const qrRes = await makeRequest('/qr');
+        const qrRes = await makeRequest('/qr', 'GET', AUTH);
         assert.strictEqual(qrRes.statusCode, 200);
         assert.ok(qrRes.body.includes('<!DOCTYPE html>'));
         assert.ok(qrRes.body.includes('Despacho de Contaduría Pública'));
         console.log("   ✓ Panel web /qr renderizado correctamente.");
+
+        // 7. El panel exige clave y /reset no acepta GET ni otros orígenes
+        console.log("7. Probando protección del panel...");
+        const wrong = { Authorization: 'Basic ' + Buffer.from('admin:otra').toString('base64') };
+        for (const path of ['/', '/qr', '/qr.png', '/status', '/reset']) {
+            assert.strictEqual((await makeRequest(path)).statusCode, 401, `${path} debe exigir clave`);
+            assert.strictEqual((await makeRequest(path, 'GET', wrong)).statusCode, 401);
+        }
+        assert.strictEqual((await makeRequest('/reset', 'POST')).statusCode, 401);
+        assert.strictEqual((await makeRequest('/reset', 'GET', AUTH)).statusCode, 405);
+        assert.strictEqual((await makeRequest('/reset', 'POST', { ...AUTH, Origin: 'https://otro.example' })).statusCode, 403);
+        console.log("   ✓ Panel protegido.");
 
         console.log("\n=======================================================");
         console.log("✔ TODAS LAS PRUEBAS DEL SERVIDOR WEB PASARON CON ÉXITO");

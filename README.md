@@ -190,10 +190,10 @@ Sigue estos pasos para ejecutar el bot de forma local:
 * **Una Sola Respuesta por Mensaje:** El bot responde con precisión una sola vez por cada mensaje recibido del cliente, evitando bucles infinitos.
 * **Filtro de Mensajes Previos:** Al conectarse, ignora automáticamente mensajes antiguos recibidos antes del arranque.
 * **Exclusión de Grupos:** El bot únicamente atiende en chats individuales directos, ignorando grupos y estados.
-* **Control Anti-Spam Fuera de Horario:** Si un usuario envía múltiples mensajes fuera de jornada, solo recibe la notificación una vez por hora (*cooldown* de 60 minutos).
+* **Control Anti-Spam Fuera de Horario:** Si un usuario envía múltiples mensajes fuera de jornada, solo recibe la notificación una vez por hora (*cooldown* de 60 minutos). El aviso nunca se envía con la oficina abierta ni en un chat donde la contadora escribió en las últimas 12 horas. Los festivos de Colombia cuentan como cerrado (`closeOnHolidays` en `config/schedule.json`).
 
 ### 3. Comandos Administrativos
-* **`/reactivar`**: Si un chat fue derivado a la contadora (silenciado para atención humana), enviar este comando reactiva las respuestas automáticas de la IA en ese chat.
+* **`/reactivar`**: Si un chat fue derivado a la contadora (silenciado para atención humana), cuando ella envía este comando desde su WhatsApp en ese chat se reactivan las respuestas automáticas de la IA en ese chat.
 
 <p align="right">(<a href="#top">Volver al inicio ⬆</a>)</p>
 
@@ -223,7 +223,7 @@ Gracias a la migración a **Baileys**, el bot consume solo ~45MB de RAM, funcion
    * `USE_PAIRING_CODE`: `false` (o `true` si prefieres código de 8 dígitos)
    * `PHONE_NUMBER`: (Opcional si usas pairing code, ej: `573001234567`)
 5. Haz clic en **Deploy Web Service**.
-6. Abre `https://tu-servicio.onrender.com/qr` en tu navegador y vincula tu WhatsApp.
+6. Abre `https://tu-servicio.onrender.com/qr` en tu navegador y vincula tu WhatsApp. Usuario: `admin`; clave: la variable `PANEL_PASSWORD` o, si no la defines, la clave temporal que aparece en los logs al arrancar.
 
 ### 🔄 Mantener el Bot Activo 24/7
 El plan gratuito de Render suspende los servicios tras 15 minutos sin tráfico HTTP. Para mantenerlo activo 24/7:
